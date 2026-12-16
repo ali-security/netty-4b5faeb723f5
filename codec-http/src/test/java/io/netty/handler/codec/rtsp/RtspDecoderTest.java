@@ -15,6 +15,7 @@
  */
 package io.netty.handler.codec.rtsp;
 
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 import io.netty.buffer.Unpooled;
@@ -76,6 +77,7 @@ public class RtspDecoderTest {
         String[] requestLines = {
                 "OPTIONS rtsp://localhost/ " + (char) 0 + "RTSP/1.0",
                 "OPTIONS rtsp://localhost/ RTSP/1.0" + (char) 0,
+                "OPTIONS" + (char) 0 + " rtsp://localhost/ RTSP/1.0",
         };
         for (String requestLine : requestLines) {
             EmbeddedChannel ch = new EmbeddedChannel(new RtspDecoder());
@@ -86,5 +88,22 @@ public class RtspDecoderTest {
             ReferenceCountUtil.release(msg);
             ch.finishAndReleaseAll();
         }
+    }
+
+    @Test
+    public void testRejectsTrailingNulInMethodName() {
+        byte[] data = ("PLAY\u0000 rtsp://172.20.184.218:554/stream RTSP/1.0\r\n"
+            + "CSeq: 1\r\n\r\n")
+            .getBytes(CharsetUtil.ISO_8859_1);
+
+        EmbeddedChannel ch = new EmbeddedChannel(new RtspDecoder());
+        ch.writeInbound(Unpooled.wrappedBuffer(data));
+
+        HttpObject res = ch.readInbound();
+        assertNotNull(res);
+        assertFalse(res.decoderResult().isSuccess());
+        ReferenceCountUtil.release(res);
+
+        ch.finishAndReleaseAll();
     }
 }
