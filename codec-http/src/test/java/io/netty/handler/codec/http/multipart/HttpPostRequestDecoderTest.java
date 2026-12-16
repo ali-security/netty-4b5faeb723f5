@@ -19,6 +19,7 @@ import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
 import io.netty.buffer.Unpooled;
 import io.netty.buffer.UnpooledByteBufAllocator;
+import io.netty.handler.codec.DecoderException;
 import io.netty.handler.codec.DecoderResult;
 import io.netty.handler.codec.http.DefaultFullHttpRequest;
 import io.netty.handler.codec.http.DefaultHttpContent;
@@ -310,7 +311,8 @@ public class HttpPostRequestDecoderTest {
         DefaultHttpRequest defaultHttpRequest =
                 new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, "/");
 
-        HttpPostRequestDecoder decoder = new HttpPostRequestDecoder(defaultHttpRequest);
+        HttpPostRequestDecoder decoder = new HttpPostRequestDecoder(defaultHttpRequest,
+                140, HttpPostRequestDecoder.DEFAULT_MAX_BUFFERED_BYTES);
 
         int firstChunk = 10;
         int middleChunk = 1024;
@@ -937,5 +939,354 @@ public class HttpPostRequestDecoderTest {
         } finally {
             assertTrue(req.release());
         }
+    }
+
+    @Test
+    public void testDecodeMultipartRequest() {
+        byte[] bodyBytes = ("--be38b42a9ad2713f\n" +
+                "content-disposition: form-data; name=\"title\"\n" +
+                "content-length: 10\n" +
+                "content-type: text/plain; charset=UTF-8\n" +
+                "\n" +
+                "bar-stream\n" +
+                "--be38b42a9ad2713f\n" +
+                "content-disposition: form-data; name=\"data\"; filename=\"data.json\"\n" +
+                "content-length: 16\n" +
+                "content-type: application/json; charset=UTF-8\n" +
+                "\n" +
+                "{\"title\":\"Test\"}\n" +
+                "--be38b42a9ad2713f--").getBytes();
+        ByteBuf content = Unpooled.directBuffer(bodyBytes.length);
+        content.writeBytes(bodyBytes);
+        FullHttpRequest req = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, "/", content);
+        req.headers().add("Content-Type", "multipart/form-data;boundary=be38b42a9ad2713f");
+
+        try {
+            HttpPostRequestDecoder decoder = new HttpPostRequestDecoder(new DefaultHttpDataFactory(false), req);
+            InterfaceHttpData data = decoder.getBodyHttpData("title");
+            assertTrue(data instanceof MemoryAttribute);
+            assertEquals("bar-stream", ((MemoryAttribute) data).getString());
+            assertTrue(data.release());
+            data = decoder.getBodyHttpData("data");
+            assertTrue(data instanceof MemoryFileUpload);
+            assertEquals("{\"title\":\"Test\"}", ((MemoryFileUpload) data).getString());
+            assertTrue(data.release());
+            decoder.destroy();
+        } catch (HttpPostRequestDecoder.ErrorDataDecoderException e) {
+            fail("Was not expecting an exception");
+        } finally {
+            assertTrue(req.release());
+        }
+    }
+
+    @Test
+    public void testTooManyFormFieldsPostStandardDecoder() {
+        HttpRequest req = new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, "/");
+
+        HttpPostRequestDecoder decoder = new HttpPostRequestDecoder(req, 1024, -1);
+
+        int num = 0;
+        while (true) {
+            try {
+                decoder.offer(new DefaultHttpContent(Unpooled.wrappedBuffer("foo=bar&".getBytes())));
+            } catch (DecoderException e) {
+                assertEquals(HttpPostRequestDecoder.TooManyFormFieldsException.class, e.getClass());
+                break;
+            }
+            assertTrue(num++ < 1024);
+        }
+        assertEquals(1024, num);
+        decoder.destroy();
+    }
+
+    @Test
+    public void testTooManyFormFieldsPostMultipartDecoder() {
+        HttpRequest req = new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, "/");
+        req.headers().add("Content-Type", "multipart/form-data;boundary=be38b42a9ad2713f");
+
+        HttpPostRequestDecoder decoder = new HttpPostRequestDecoder(req, 1024, -1);
+        decoder.offer(new DefaultHttpContent(Unpooled.wrappedBuffer("--be38b42a9ad2713f\n".getBytes())));
+
+        int num = 0;
+        while (true) {
+            try {
+                byte[] bodyBytes = ("content-disposition: form-data; name=\"title\"\n" +
+                        "content-length: 10\n" +
+                        "content-type: text/plain; charset=UTF-8\n" +
+                        "\n" +
+                        "bar-stream\n" +
+                        "--be38b42a9ad2713f\n").getBytes();
+                ByteBuf content = Unpooled.wrappedBuffer(bodyBytes);
+                decoder.offer(new DefaultHttpContent(content));
+            } catch (DecoderException e) {
+                assertEquals(HttpPostRequestDecoder.TooManyFormFieldsException.class, e.getClass());
+                break;
+            }
+            assertTrue(num++ < 1024);
+        }
+        assertEquals(1024, num);
+        decoder.destroy();
+    }
+
+    @Test
+    public void testTooLongFormFieldStandardDecoder() {
+        HttpRequest req = new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, "/");
+
+        HttpPostRequestDecoder decoder = new HttpPostRequestDecoder(req, -1, 16 * 1024);
+
+        try {
+            decoder.offer(new DefaultHttpContent(Unpooled.wrappedBuffer(new byte[16 * 1024 + 1])));
+            fail();
+        } catch (DecoderException e) {
+            assertEquals(HttpPostRequestDecoder.TooLongFormFieldException.class, e.getClass());
+        }
+        decoder.destroy();
+    }
+
+    @Test
+    public void testFieldGreaterThanMaxBufferedBytesStandardDecoder() {
+        HttpRequest req = new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, "/");
+
+        HttpPostRequestDecoder decoder = new HttpPostRequestDecoder(req, -1, 6);
+
+        decoder.offer(new DefaultHttpContent(Unpooled.wrappedBuffer("foo=bar".getBytes())));
+        decoder.destroy();
+    }
+
+    @Test
+    public void testTooLongFormFieldMultipartDecoder() {
+        HttpRequest req = new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, "/");
+        req.headers().add("Content-Type", "multipart/form-data;boundary=be38b42a9ad2713f");
+
+        HttpPostRequestDecoder decoder = new HttpPostRequestDecoder(req, -1, 16 * 1024);
+
+        try {
+            decoder.offer(new DefaultHttpContent(Unpooled.wrappedBuffer(new byte[16 * 1024 + 1])));
+            fail();
+        } catch (DecoderException e) {
+            assertEquals(HttpPostRequestDecoder.TooLongFormFieldException.class, e.getClass());
+        }
+        decoder.destroy();
+    }
+
+    @Test
+    public void testFieldGreaterThanMaxBufferedBytesMultipartDecoder() {
+        HttpRequest req = new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, "/");
+        req.headers().add("Content-Type", "multipart/form-data;boundary=be38b42a9ad2713f");
+
+        // This version of the multipart decoder expects the opening delimiter at the start of the body
+        // (it does not skip a preamble), so the field is preceded by it to be fully consumed.
+        byte[] bodyBytes = ("--be38b42a9ad2713f\n" +
+                "content-disposition: form-data; name=\"title\"\n" +
+                "content-length: 10\n" +
+                "content-type: text/plain; charset=UTF-8\n" +
+                "\n" +
+                "bar-stream\n" +
+                "--be38b42a9ad2713f\n").getBytes();
+
+        HttpPostRequestDecoder decoder = new HttpPostRequestDecoder(req, -1, bodyBytes.length - 1);
+
+        decoder.offer(new DefaultHttpContent(Unpooled.wrappedBuffer(bodyBytes)));
+        decoder.destroy();
+    }
+
+    @Test
+    public void testTooLongMultipartHeaderMultipartDecoder() {
+        HttpRequest req = new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, "/");
+        req.headers().add("Content-Type", "multipart/form-data;boundary=be38b42a9ad2713f");
+
+        HttpPostRequestDecoder decoder = new HttpPostRequestDecoder(req, -1, 16 * 1024);
+        decoder.offer(new DefaultHttpContent(Unpooled.wrappedBuffer("--be38b42a9ad2713f\n".getBytes())));
+
+        // A content-disposition header line that never ends must not be buffered without limit
+        byte[] header = new byte[16 * 1024 + 1];
+        Arrays.fill(header, (byte) 'a');
+        try {
+            decoder.offer(new DefaultHttpContent(Unpooled.wrappedBuffer(
+                    "content-disposition: form-data; name=\"".getBytes(), header)));
+            fail();
+        } catch (DecoderException e) {
+            assertEquals(HttpPostRequestDecoder.TooLongFormFieldException.class, e.getClass());
+        } finally {
+            decoder.destroy();
+        }
+    }
+
+    @Test
+    public void testTooManyFormFieldsDefaultLimitPostStandardDecoder() {
+        // The pre-existing constructor must apply the default field limit
+        HttpRequest req = new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, "/");
+
+        HttpPostRequestDecoder decoder = new HttpPostRequestDecoder(req);
+        try {
+            int num = 0;
+            while (true) {
+                try {
+                    decoder.offer(new DefaultHttpContent(Unpooled.wrappedBuffer("foo=bar&".getBytes())));
+                } catch (DecoderException e) {
+                    assertEquals(HttpPostRequestDecoder.TooManyFormFieldsException.class, e.getClass());
+                    break;
+                }
+                assertTrue(num++ < HttpPostRequestDecoder.DEFAULT_MAX_FIELDS);
+            }
+            assertEquals(HttpPostRequestDecoder.DEFAULT_MAX_FIELDS, num);
+        } finally {
+            decoder.destroy();
+        }
+    }
+
+    @Test
+    public void testTooManyFormFieldsDefaultLimitMultipartDecoder() {
+        // The pre-existing constructor must apply the default field limit
+        HttpRequest req = new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, "/");
+        req.headers().add("Content-Type", "multipart/form-data;boundary=be38b42a9ad2713f");
+
+        HttpPostRequestDecoder decoder = new HttpPostRequestDecoder(req);
+        try {
+            decoder.offer(new DefaultHttpContent(Unpooled.wrappedBuffer("--be38b42a9ad2713f\n".getBytes())));
+
+            int num = 0;
+            while (true) {
+                try {
+                    byte[] bodyBytes = ("content-disposition: form-data; name=\"title\"\n" +
+                            "content-length: 10\n" +
+                            "content-type: text/plain; charset=UTF-8\n" +
+                            "\n" +
+                            "bar-stream\n" +
+                            "--be38b42a9ad2713f\n").getBytes();
+                    decoder.offer(new DefaultHttpContent(Unpooled.wrappedBuffer(bodyBytes)));
+                } catch (DecoderException e) {
+                    assertEquals(HttpPostRequestDecoder.TooManyFormFieldsException.class, e.getClass());
+                    break;
+                }
+                assertTrue(num++ < HttpPostRequestDecoder.DEFAULT_MAX_FIELDS);
+            }
+            assertEquals(HttpPostRequestDecoder.DEFAULT_MAX_FIELDS, num);
+        } finally {
+            decoder.destroy();
+        }
+    }
+
+    @Test
+    public void testTooLongFormFieldDefaultLimitStandardDecoder() {
+        // The pre-existing constructor must apply the default buffered bytes limit
+        HttpRequest req = new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, "/");
+
+        HttpPostRequestDecoder decoder = new HttpPostRequestDecoder(req);
+        try {
+            decoder.offer(new DefaultHttpContent(Unpooled.wrappedBuffer(
+                    new byte[HttpPostRequestDecoder.DEFAULT_MAX_BUFFERED_BYTES + 1])));
+            fail();
+        } catch (DecoderException e) {
+            assertEquals(HttpPostRequestDecoder.TooLongFormFieldException.class, e.getClass());
+        } finally {
+            decoder.destroy();
+        }
+    }
+
+    @Test
+    public void testTooLongFormFieldDefaultLimitMultipartDecoder() {
+        // The pre-existing constructor must apply the default buffered bytes limit
+        HttpRequest req = new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, "/");
+        req.headers().add("Content-Type", "multipart/form-data;boundary=be38b42a9ad2713f");
+
+        HttpPostRequestDecoder decoder = new HttpPostRequestDecoder(new DefaultHttpDataFactory(false), req);
+        try {
+            decoder.offer(new DefaultHttpContent(Unpooled.wrappedBuffer(
+                    new byte[HttpPostRequestDecoder.DEFAULT_MAX_BUFFERED_BYTES + 1])));
+            fail();
+        } catch (DecoderException e) {
+            assertEquals(HttpPostRequestDecoder.TooLongFormFieldException.class, e.getClass());
+        } finally {
+            decoder.destroy();
+        }
+    }
+
+    @Test
+    public void testChunkedFileUploadLargerThanDefaultMaxBufferedBytesMultipartDecoder() throws Exception {
+        // A streamed file part larger than the buffered bytes limit must still be decoded: only a possible
+        // partial delimiter is allowed to stay buffered while waiting for the next chunks
+        byte[] fileContent = multipartFileContent(HttpPostRequestDecoder.DEFAULT_MAX_BUFFERED_BYTES * 2 + 123);
+        byte[] body = multipartFileUploadBody(fileContent);
+
+        HttpRequest req = new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, "/");
+        req.headers().add("Content-Type", "multipart/form-data;boundary=be38b42a9ad2713f");
+
+        HttpPostRequestDecoder decoder = new HttpPostRequestDecoder(new DefaultHttpDataFactory(false), req);
+        try {
+            int chunkSize = 8192;
+            for (int offset = 0; offset < body.length; offset += chunkSize) {
+                decoder.offer(new DefaultHttpContent(
+                        Unpooled.wrappedBuffer(body, offset, Math.min(chunkSize, body.length - offset))));
+            }
+            decoder.offer(LastHttpContent.EMPTY_LAST_CONTENT);
+
+            FileUpload upload = (FileUpload) decoder.getBodyHttpData("data");
+            assertNotNull(upload);
+            try {
+                assertArrayEquals(fileContent, upload.get());
+            } finally {
+                upload.release();
+            }
+        } finally {
+            decoder.destroy();
+        }
+    }
+
+    @Test
+    public void testFileUploadSplitInTwoChunksAtEveryPositionMultipartDecoder() throws Exception {
+        // Data moved out of the undecoded buffer before the delimiter is found must not lose or gain any byte,
+        // whatever byte (CR, LF, '-', partial delimiter...) the chunk boundary falls on
+        byte[] fileContent = multipartFileContent(102);
+        byte[] body = multipartFileUploadBody(fileContent);
+        int dataStart = MULTIPART_FILE_UPLOAD_HEAD.length();
+
+        for (int split = dataStart; split < body.length; split++) {
+            HttpRequest req = new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, "/");
+            req.headers().add("Content-Type", "multipart/form-data;boundary=be38b42a9ad2713f");
+
+            HttpPostRequestDecoder decoder = new HttpPostRequestDecoder(new DefaultHttpDataFactory(false), req);
+            try {
+                decoder.offer(new DefaultHttpContent(Unpooled.wrappedBuffer(body, 0, split)));
+                decoder.offer(new DefaultLastHttpContent(Unpooled.wrappedBuffer(body, split, body.length - split)));
+
+                FileUpload upload = (FileUpload) decoder.getBodyHttpData("data");
+                assertNotNull("split at " + split, upload);
+                try {
+                    assertArrayEquals("split at " + split, fileContent, upload.get());
+                } finally {
+                    upload.release();
+                }
+            } finally {
+                decoder.destroy();
+            }
+        }
+    }
+
+    private static final String MULTIPART_FILE_UPLOAD_HEAD = "--be38b42a9ad2713f\r\n" +
+            "content-disposition: form-data; name=\"data\"; filename=\"data.bin\"\r\n" +
+            "content-type: application/octet-stream\r\n" +
+            "\r\n";
+
+    private static final String MULTIPART_FILE_UPLOAD_TAIL = "\r\n--be38b42a9ad2713f--\r\n";
+
+    private static byte[] multipartFileUploadBody(byte[] fileContent) {
+        byte[] head = MULTIPART_FILE_UPLOAD_HEAD.getBytes(CharsetUtil.US_ASCII);
+        byte[] tail = MULTIPART_FILE_UPLOAD_TAIL.getBytes(CharsetUtil.US_ASCII);
+        byte[] body = new byte[head.length + fileContent.length + tail.length];
+        System.arraycopy(head, 0, body, 0, head.length);
+        System.arraycopy(fileContent, 0, body, head.length, fileContent.length);
+        System.arraycopy(tail, 0, body, head.length + fileContent.length, tail.length);
+        return body;
+    }
+
+    private static byte[] multipartFileContent(int length) {
+        // CR, LF, '-' and near misses of the "--be38b42a9ad2713f" delimiter
+        byte[] pattern = "data\r\n-\r\r\n--be38b42a9ad2713\r\n--be38b42a9ad2713e-".getBytes(CharsetUtil.US_ASCII);
+        byte[] content = new byte[length];
+        for (int i = 0; i < length; i++) {
+            content[i] = pattern[i % pattern.length];
+        }
+        return content;
     }
 }
